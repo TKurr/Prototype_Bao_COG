@@ -1,0 +1,5 @@
+\section{Conclusion}
+
+Bao enabled the prototype to obtain the compressed tiles for a COG image window and verify them, together with the metadata needed to locate them, against one trusted BLAKE3 root. The tested corrupted and misaddressed responses were rejected, and the separate, coalesced, and whole-file strategies agreed on the original tile bytes. A client can therefore preserve selective reads without treating the mirror as the authority for the dataset version.
+
+The results support two distinct conclusions. First, verified partial retrieval can sharply reduce transferred bytes relative to a whole-file checksum workflow when the window is a small portion of the raster. Second, there is no universal gap threshold: contiguous merging reduced request and proof overhead for the square windows, whereas merging across larger gaps bought fewer requests by transferring unrequested tiles. The latency gains observed on loopback depend on sequential requests and the cost of launching Bao processes. The appropriate next comparison is an in-process verifier under controlled bandwidth and concurrent transport, using more scenes and sequences of viewport changes.

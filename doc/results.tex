@@ -1,0 +1,91 @@
+\section{Results}
+\label{sec:results}
+
+\begin{table}[t]
+\caption{Input File and Outboard Sizes}
+\label{tab:datasets}
+\centering
+\begin{tabular}{lrr}
+\toprule
+Raster & File (bytes) & Outboard (bytes)\\
+\midrule
+B05, scene 30UWA & 34{,}646{,}840 & 2{,}165{,}384\\
+B8A, scene 53WMQ & 7{,}700{,}796 & 481{,}288\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table*}[t]
+\caption{Request Counts and Response Body Sizes for Verified Partial Reads}
+\label{tab:traffic}
+\centering
+\begin{tabular}{lllr rrrr rrrr}
+\toprule
+& & & & \multicolumn{4}{c}{Requests} & \multicolumn{4}{c}{Response body (KiB)}\\
+\cmidrule(lr){5-8} \cmidrule(l){9-12}
+Band & Level & Window & Tiles & Split & M0 & M32 & M512 & Split & M0 & M32 & M512\\
+\midrule
+B05 & 0 & Square &  9 & 10 & 4 & 4 & 4 & 2193.8 & 2181.8 & 2181.8 & 2181.8\\
+B05 & 0 & Strip  &  3 &  4 & 4 & 4 & 4 &  740.3 &  740.3 &  740.3 &  740.3\\
+B05 & 2 & Square & 25 & 26 & 6 & 2 & 2 & 1214.1 & 1173.9 & 1252.1 & 1252.1\\
+B05 & 2 & Strip  &  5 &  6 & 6 & 6 & 2 &  205.3 &  205.3 &  205.3 & 1036.6\\
+B8A & 0 & Square &  9 & 10 & 4 & 3 & 3 &   25.7 &   15.3 &   17.8 &   17.8\\
+B8A & 0 & Strip  &  3 &  4 & 4 & 3 & 3 &   12.1 &   12.1 &   15.7 &   15.7\\
+B8A & 2 & Square & 25 & 26 & 6 & 4 & 2 &  229.6 &  193.2 &  207.8 &  289.5\\
+B8A & 2 & Strip  &  5 &  6 & 6 & 4 & 2 &   15.0 &   15.0 &   29.7 &  188.5\\
+\bottomrule
+\end{tabular}
+
+\smallskip
+{\footnotesize Split requests each tile separately. M0, M32, and M512 merge with maximum gaps of 0, 32, and 512\,KiB. Counts and sizes were unchanged by the imposed delay.}
+\end{table*}
+
+\subsection{Correctness and fixed overheads}
+
+All 240 observations produced the same verified tile fingerprint as the full-file baseline \emph{within their matching file, level, and window}. The three integration tests passed, covering agreement between retrieval strategies, rejection of a changed metadata response, and rejection of a corrupted tile slice and a slice used at the wrong offset. Thus, within the tested scope, coalescing preserved which raster bytes were accepted.
+
+The rasters differ by about a factor of 4.5 in file size (Table~\ref{tab:datasets}), although both have \(5490\times5490\) pixels at level 0 and \(1373\times1373\) pixels at level 2. Internal tile dimensions are \(512\times512\) and \(256\times256\), respectively, for these two levels on both files. The outboard adds approximately 6.25\% to the mirror-side storage for each file. The bytes required in a single response may still vary by the location and length of a requested interval.
+
+In each measured partial read, one verified metadata-page request was enough to locate the selected tiles. The response was 5192 bytes for B05 and 5000 bytes for B8A. These costs are common to the partial strategies and should not be mistaken for bytes added by merging gaps. They also explain why a very small compressed payload need not translate to a similarly small response total. For the B8A level-2 strip, only 745 bytes of compressed tile payload were needed; with split reads, 15{,}408 response bytes were observed, including the verified metadata page.
+
+\subsection{Requests and transferred data}
+
+Table~\ref{tab:traffic} shows that contiguous-only merging reduced request count for all four square windows without intentionally reading additional raster bytes. In the B05 level-2 square, for instance, 26 requests became six and the body shrank by 41{,}120 bytes. The body reduction is possible because a merged Bao encoding can avoid sending proof records and overlapping boundary chunks again. Neither total changed for the strips at \(g=0\), because none of their selected tile intervals were adjacent.
+
+Increasing the threshold to 32\,KiB reduced request counts further in five of the eight file--level--window combinations. For the B05 level-2 square, the requested tile data grew by 85{,}255 bytes when moving from M0 to M32, while the actual body grew by 80{,}032 bytes: the change in proof and chunk framing slightly offset the deliberate overfetch. In contrast, both B05 level-0 windows kept exactly the same counts and bytes even at 512\,KiB. Their relevant gaps were too large for the threshold to bridge.
+
+The high threshold is particularly costly for narrow windows. For the B05 level-2 strip, M512 reduced the count from six to two but raised the response total from 210{,}224 to 1{,}061{,}520 bytes, just over five times the contiguous-only transfer. For the B8A level-2 strip, the same threshold transferred 193{,}040 bytes compared with 15{,}408 for M0. This increase reflects unselected compressed tiles between the requested rows, not a change in proof validity. Nevertheless, even M512 transferred less than the whole file in these cases. Across all eight windows M32 transferred 93.6--99.8\% fewer body bytes than a full download.
+
+\begin{table*}[t]
+\caption{Median End-to-End Time by Fixed Delay and Retrieval Strategy}
+\label{tab:time}
+\centering
+\begin{tabular}{lll rrrrr rrrrr}
+\toprule
+& & & \multicolumn{5}{c}{0\,ms added delay per request} &
+\multicolumn{5}{c}{20\,ms added delay per request}\\
+\cmidrule(lr){4-8} \cmidrule(l){9-13}
+Band & Level & Window & Full & Split & M0 & M32 & M512 & Full & Split & M0 & M32 & M512\\
+\midrule
+B05 & 0 & Square & 230.7 & 709.0 & 323.4 & 348.6 & 351.9 & 227.2 & 797.0 & 352.1 & 382.3 & 335.8\\
+B05 & 0 & Strip & 196.2 & 275.8 & 259.6 & 275.8 & 245.5 & 211.7 & 281.3 & 303.5 & 288.3 & 293.0\\
+B05 & 2 & Square & 214.2 & 1569.1 & 416.6 & 184.0 & 192.8 & 174.6 & 1846.6 & 476.8 & 176.2 & 168.4\\
+B05 & 2 & Strip & 226.3 & 325.2 & 362.0 & 360.8 & 153.2 & 176.8 & 399.9 & 395.1 & 434.1 & 172.4\\
+B8A & 0 & Square & 69.8 & 418.7 & 165.6 & 154.3 & 123.8 & 108.9 & 716.3 & 277.9 & 224.8 & 233.5\\
+B8A & 0 & Strip & 69.8 & 163.4 & 167.5 & 137.6 & 136.9 & 112.1 & 303.6 & 308.8 & 230.4 & 227.8\\
+B8A & 2 & Square & 100.6 & 1363.9 & 315.2 & 206.2 & 108.4 & 95.8 & 1908.4 & 475.8 & 295.7 & 184.5\\
+B8A & 2 & Strip & 68.4 & 286.2 & 287.4 & 179.4 & 94.3 & 112.5 & 443.1 & 439.8 & 314.4 & 167.2\\
+\bottomrule
+\end{tabular}
+
+\smallskip
+{\footnotesize All entries are milliseconds; each is the median of three trials. Timing differences between schedules with identical ranges are measurement variation, not a change in the merge policy.}
+\end{table*}
+
+\subsection{End-to-end elapsed time}
+
+Every square window benefited from contiguous-only merging relative to split retrieval at both delay settings (Table~\ref{tab:time}). For the B05 level-2 square with the 20\,ms delay, M0 reduced the median from 1846.6 to 476.8\,ms. M32 reduced it further to 176.2\,ms by replacing four more sequential requests with bytes across the intervening gaps. The median of measured client-side Bao call times was 518.7\,ms for the split strategy, 129.1\,ms for M0, and 49.6\,ms for M32. These times include process startup; they are not rates for the BLAKE3 algorithm itself. The remaining end-to-end cost includes mirror processing, transfer, TIFF interpretation, and other client operations.
+
+Full downloads remained competitive in this local environment. For the B8A level-2 square at 20\,ms, M512 fetched only 296{,}400 bytes compared with 7{,}700{,}796 bytes for full retrieval, yet took 184.5 rather than 95.8\,ms. The baseline uses one request, one client-side hashing process, and no slice-extraction process on the server. Across the 16 conditions it was fastest by median in 12. The other four conditions were on B05 at level 2: the square and strip windows at both tested delay settings. Some differences were small, for example 168.4 versus 174.6\,ms for the B05 square at 20\,ms. The three-trial design does not justify treating such small gaps as robust speedups.
+
+M32 and M512 made exactly the same requests for five of the eight windows; differences between their timings in those cases reflect run-to-run variation. For the three windows where 512\,KiB actually changed the schedule (the B05 level-2 strip and the two B8A level-2 windows), the median dropped at both delay settings while bytes increased. On loopback, the fixed cost of the avoided operations was large enough to outweigh that increase. This demonstrates the trade-off under the measured setup, not that large gaps should be merged on a bandwidth-constrained network.

@@ -1,0 +1,161 @@
+\documentclass[conference]{IEEEtran}
+
+\usepackage[T1]{fontenc}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{cite}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\usepackage[hidelinks]{hyperref}
+\urlstyle{same}
+
+\begin{document}
+
+\title{Evaluating Range Coalescing for Partial Integrity Verification of Cloud-Optimized GeoTIFFs with Bao}
+
+\author{\IEEEauthorblockN{Theo Kurniady -- 13523154}
+\IEEEauthorblockA{\textit{Informatics Study Program}\\
+\textit{School of Electrical Engineering and Informatics, Institut Teknologi Bandung}\\
+Bandung, Indonesia\\
+\texttt{13523154@std.stei.itb.ac.id}\\
+\texttt{theokurniady12@gmail.com}}}
+
+\maketitle
+
+\input{abstract}
+
+\begin{IEEEkeywords}
+Bao, BLAKE3, Cloud-Optimized GeoTIFF, cryptographic hashes, partial integrity verification, range coalescing
+\end{IEEEkeywords}
+
+\section{Introduction}
+
+A map viewer does not need every pixel in a satellite image when a user opens a small region or changes zoom. Cloud-Optimized GeoTIFF (COG) exploits this observation: the reader retrieves TIFF metadata and the compressed tiles that intersect its window at the relevant resolution~\cite{ogc,gdal}. Selective access saves bandwidth and helps avoid downloading areas the user never views. Its value is particularly clear for raster catalogs in which one analysis touches only a few windows from each product.
+
+Selective access creates a verification problem when the data plane and the source of authority are different. A researcher might trust a particular release published by a data provider but retrieve its bytes from a campus mirror, a local cache, or a third-party service. HTTPS can authenticate the server and protect the connection~\cite{tls}; it cannot establish by itself that a response from that server matches a separately identified release. A stale bundle or a corrupt tile can affect analysis even when a window still renders. Furthermore, if the directory or the tile-offset table is wrong, byte ranges that are valid somewhere in the file may no longer be the ones needed for the intended window.
+
+A trusted whole-file hash detects changes to the complete object after all of it has been obtained. This is a workable baseline, but it discards selective access. A hash computed over just the requested tile also provides no independent evidence of its origin unless the expected tile hash comes from a trusted source. Bao gives another option: an untrusted mirror supplies a slice encoding from which the client verifies a specific interval against an already trusted BLAKE3 digest~\cite{bao,blake3}. The publisher need not send the client a catalog of every tile hash.
+
+Separate proofs for individual tiles are an obvious implementation, but selective access does not necessarily mean one request per tile. Nearby stored tiles can be requested together. This can avoid repeated proof material and decrease the number of sequential requests, while forcing the client to retrieve intervening bytes it did not ask for. The trade-off depends on the tile layout, compression, and the cost of a request. An optimization that helps a compact window at one overview can be ineffective for a narrow strip or can consume more bandwidth at another overview.
+
+This report addresses three questions:
+\begin{enumerate}
+  \item Can a client use Bao to verify both the metadata needed to select tiles and the compressed tile bytes returned for an image window?
+  \item How do merging only contiguous tile ranges and merging across small gaps change total response bytes, request counts, and end-to-end time?
+  \item When does a byte-saving strategy still lose to a whole-file download on latency in this prototype?
+\end{enumerate}
+The contribution is a runnable publisher--mirror--client prototype and a controlled comparison on two public Sentinel-2 rasters. The cryptographic construction is Bao as published; the experimental contribution is how authenticated reads are scheduled for an unchanged COG. The report measures integrity of byte retrieval and does not evaluate geographic accuracy, decompression, or interactive rendering.
+
+\section{Background and Related Work}
+
+\subsection{Cloud-Optimized GeoTIFF}
+
+A TIFF image file directory (IFD) contains tags that describe image dimensions, compression, and the layout of pixel storage. In a tiled image, the tile-offset and tile-byte-count arrays give the location and length of each tile payload. A COG places these structures and tile data so that a reader can retrieve useful subsets efficiently. Its reduced-resolution images, called \emph{overviews}, let a client inspect a larger area without retrieving all full-resolution pixels~\cite{ogc,gdal}. Level zero in this report is the full-resolution image; a larger level index refers to a lower-resolution overview. Coordinates are local to the selected level.
+
+HTTP byte ranges let a server return part of a representation rather than the full file. RFC~9110 permits handling several requested ranges and notes that a server can combine nearby ranges, in part because framing each part has a cost~\cite{http}. Existing COG readers already group requests for adjacent byte intervals; examples using Rasterio and GDAL show that several spatial tiles can be fetched with fewer requests when stored contiguously~\cite{cogguide}. This report preserves that idea but measures it with an integrity proof associated with each returned interval. Neither the prototype endpoint nor its responses are presented as a replacement for the standard HTTP Range protocol.
+
+\subsection{BLAKE3 and Bao}
+
+BLAKE3 is a cryptographic hash whose unkeyed mode divides a message into chunks of at most 1024 bytes and combines their chaining values in a binary tree~\cite{blake3}. Chunk positions and the distinction between leaf, parent, and root computations are defined by the hash construction. The ordinary 32-byte BLAKE3 digest of the complete raster is the verification anchor. A tile is a unit of the TIFF format, not a BLAKE3 chunk: one compressed tile can span many chunks, and its two ends can lie inside chunks shared with other file data.
+
+Bao specifies encodings for verified streaming and slicing using that tree~\cite{bao}. Its \emph{outboard} encoding stores the tree information separately from the source data. A slice response includes complete chunks needed to verify the requested bytes and the parent records needed to connect them to the root. Each parent record holds two 32-byte chaining values. An eight-byte length field appears at the start of the encoding. Consequently, a response contains more than the requested payload: it can include boundary-chunk bytes as well as tree information. A verifier configured with the expected root, offset, and count releases the requested bytes once the relevant checks succeed.
+
+Tree-based inclusion proofs also appear in Certificate Transparency~\cite{ct}, although its inclusion proofs refer to log entries rather than byte intervals in an existing raster. HTTP digest fields can check the content or representation to which they apply~\cite{httpdigest}. Recomputing a digest supplied exclusively by the mirror does not, however, anchor a partial response to a root from the publisher. For a fixed raster, another design would distribute an authenticated list of per-tile hashes together with a trusted tile index. This could give short individual checks after the index is available, but the client or publisher must support that extra index, and metadata reads would still need protection. Bao applies to arbitrary file offsets and can use one pinned root for both the TIFF parser and tile retrieval. The experiment does not compare these alternative authentication schemes.
+
+\section{Threat Model and Prototype Design}
+
+\subsection{Trusted inputs and guarantee}
+
+The publisher selects one immutable raster byte string \(F\) and authenticates the binding between its dataset identifier, size \(n=|F|\), and root \(h=\operatorname{BLAKE3}(F)\). In the prototype, the user pins the pair \((n,h)\) through a local JSON manifest prepared from the selected file. The mirror does not serve that manifest. There is no signature implementation for obtaining the manifest over a network. A deployment could distribute that pair in signed metadata; systems such as The Update Framework provide related precedents for authenticating artifact sizes and hashes~\cite{tuf}.
+
+The mirror holds the file and the outboard but is not trusted for correctness. It may return corrupt bytes, an incomplete response, or valid bytes from a different location or release. For the client-selected interval \([s,e)\), the intended guarantee is that a successful read delivers exactly \(F[s:e]\) for the pinned root and offsets. This guarantee relies on BLAKE3 and Bao's verification, the trusted manifest, and correct implementation. The client rejects a failed decoder run and rejects output whose length differs from \(e-s\). It uses the trusted file size for file-like seeks and range bounds; it does not treat the length field in an arbitrary slice as an authenticated file size. The tool buffers the verifier output and only returns it after the decoder succeeds, even if the decoder would otherwise emit some valid bytes before discovering a later error.
+
+The mirror can still delay or refuse reads. The approach does not establish freshness: a client that pins an old release will correctly accept bytes from that old release. It also does not hide the requested offsets or the image content. A trusted root binds the bytes published for a version, not the correctness of elevation values, imagery provenance outside that publication, or the scientific validity of a derived product. For a service that trusts its single HTTPS origin and has no independent release to pin, the added proof mechanism addresses a different requirement and may be unnecessary.
+
+\subsection{Publisher, mirror, and verified reader}
+
+The publisher computes one root over the unmodified COG and builds the outboard with the Bao command-line tool. The mirror accepts a start byte and a byte count at a local HTTP endpoint, extracts the corresponding Bao encoding from the file and outboard, and returns it in the response body. A separate endpoint streams the raw raster for the full-download baseline. Requests are restricted to valid, nonempty intervals within the file. These two endpoints let the experiment control both the input bytes and per-request delay without requiring a configurable cloud storage service.
+
+The Python client first supplies \texttt{tifffile} with a seekable reader backed by verified 4-KiB pages. On a cache miss, the reader obtains a Bao slice for the page and verifies it before making it visible to the TIFF parser. Subsequent reads in that page use the already verified copy. This prevents an untrusted mirror from defining the tile geometry, compression tags, or offsets used by the parser. Importantly, a proof for a valid payload would not by itself authenticate an unverified directory that pointed to that payload. The client then maps the requested pixel rectangle to rows and columns of tiles at its selected level. For each intersecting non-sparse tile, the authenticated directory determines its compressed byte interval.
+
+The selection routine checks that the window fits the chosen level, that offsets and sizes are in the pinned file, and that the input is a tiled, two-dimensional TIFF with contiguous samples. Sparse entries indicated by zero offset and zero byte count do not require a data request. The benchmark fingerprints the selected compressed bytes in byte-offset order to compare strategies; it does not expose any pixels or count decompression in its timings. Authentication still covers the TIFF metadata that determines how a subsequent reader would interpret the tiles.
+
+\subsection{Range scheduling}
+
+For the separate strategy, the client requests each unique selected range. For coalescing, it sorts the ranges by their byte offsets and scans from left to right. It keeps one current interval \([s,e)\); given the next interval \([s',e')\), it extends the current interval to \([s,\max(e,e'))\) if \(s'-e\leq g\), where \(g\) is the maximum tolerated gap in bytes. Otherwise it emits the current interval and starts a new one. Sorting takes \(O(k\log k)\) time for \(k\) unsorted ranges, and the scan takes \(O(k)\). With \(g=0\), the strategy merges overlaps and directly adjacent intervals. Positive thresholds can combine ranges that omit one or more intervening stored tiles. Distance here is between \emph{file offsets}, not between pixel coordinates.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[x=0.53cm,y=0.48cm,>=Stealth,font=\footnotesize]
+  \draw[fill=gray!24] (0,0) rectangle (2,1);
+  \draw[densely dashed] (2,0) rectangle (4.2,1);
+  \draw[fill=gray!24] (4.2,0) rectangle (6.4,1);
+  \node at (1,0.5) {Tile A};
+  \node at (3.1,0.5) {Gap};
+  \node at (5.3,0.5) {Tile B};
+  \draw[<->] (0,1.35) -- (2,1.35);
+  \draw[<->] (4.2,1.35) -- (6.4,1.35);
+  \node[anchor=west] at (6.65,1.35) {Separate};
+  \draw[<->] (0,-0.42) -- (6.4,-0.42);
+  \node[anchor=west] at (6.65,-0.42) {Merged};
+\end{tikzpicture}
+\caption{Separate reads request only the selected byte intervals. One merged read also requests the gap, and Bao may add proof and boundary bytes in either schedule.}
+\label{fig:gap}
+\end{figure}
+
+As illustrated in Fig.~\ref{fig:gap}, merging changes what is downloaded but not which tiles are consumed. After verifying the requested merged interval, the client extracts the tile bytes at their verified offsets and discards the rest. It reports a result only if every selected interval has been covered. The policy is intentionally simple and has no network estimator. An identical threshold can therefore behave differently on TIFFs with different overview layouts or compression ratios.
+
+\section{Evaluation Methodology}
+
+\subsection{Datasets and workloads}
+
+The inputs are two single-band Sentinel-2 Level-2A COGs from different scenes in the public Sentinel-2 COG collection~\cite{sentinel,b05,b8a}. Testing unmodified files preserves their original offsets, tile sizes, and compression. This matters because a different export of the same scene can change the byte distances observed by the scheduler. The publisher's outboard is built once per file outside the timed trials.
+
+For each raster, the benchmark runs at level 0 (native resolution) and level 2 (an internal overview). The pixel rectangles start at \((128,128)\) in the selected level's coordinate grid. The square window is \(900\times900\) pixels and crosses several rows and columns of tiles. The vertical strip is \(64\times900\) and touches only one tile column in the tested layouts, making gaps between selected tiles more likely. The same pixel coordinates at different overview levels do not imply the same geographic footprint. Comparisons of strategies always use the same file, level, and window.
+
+\subsection{Comparison and instrumentation}
+
+The five configurations are: full download verified by BLAKE3; one Bao request per tile range; and Bao coalescing with \(g\) equal to 0, 32\,KiB, or 512\,KiB. Both baselines authenticate against the same root as the merged configurations. The full-file path checks the entire file before parsing its metadata. All partial paths use the same verified reader and metadata page size. The requested range length, which feeds the coalescing rule, excludes proof framing; all actual proof bytes are charged to the strategy that uses them.
+
+The experiment uses one Windows 11 system with an Intel Core i7-13620H and approximately 16\,GiB of installed memory, Python 3.12.10, \texttt{tifffile} 2025.6.11, and Bao CLI 0.13.1. Client and server run on the same machine over IPv4 loopback. Requests are sequential. The mirror adds either 0 or 20\,ms of fixed processing delay before serving each request. This models the effect of paying a fixed cost for more requests; it does not impose a link rate or reproduce WAN latency, packet loss, or multiplexing. A new client starts with an empty application metadata cache for each trial. OS file caches are not flushed.
+
+The design crosses two rasters, two levels, two window shapes, and two delay settings (16 conditions). It runs three trials for each of the five configurations in each condition, for 240 measurements. The trial--configuration pairs within each condition are shuffled with the same reproducible seed (17). The stopwatch uses a monotonic clock around the complete client operation. Elapsed time includes metadata reads and parsing, calls to Bao, response transfer, and the final comparison fingerprint. Process startup occurs for each partial request both on the mirror and on the client. Rather than subtracting it, we report end-to-end prototype measurements and discuss its implications. The accompanying CSV preserves individual observations; elapsed times in the paper are medians of three observations within a condition.
+
+Responses are counted at the client, including the metadata reads necessary to locate the tiles. We measure body bytes, excluding HTTP headers, and record requested raster bytes before Bao framing. This lets us separate extra raster bytes deliberately included by the optimizer from bytes due to proof encoding, chunk boundaries, and the common metadata path. The full-file baseline sends the raster bytes without Bao framing because it can hash those bytes directly. The primary evaluation does not include publisher preparation time or outboard transmission. The outboard remains at the mirror and its disk size is reported separately.
+
+\subsection{Integrity checks}
+
+First, all configurations in a condition must produce the same SHA-256 fingerprint of the selected compressed tile bytes. SHA-256 here is a test oracle for comparing outputs; the actual integrity check remains BLAKE3 or verified Bao decoding. This cross-check detects scheduling mistakes such as silently missing a selected tile or hashing bytes from an unintended part of a merged response. It is not, by itself, a test of the security of BLAKE3.
+
+The integration suite also tests failure behavior on a small tiled fixture. It confirms that a valid slice is accepted, that a changed byte in a tile slice is rejected, and that a valid slice served for a different offset is rejected for the tested pair of distinct offsets. A separate test corrupts the first metadata response in memory and checks that verification fails at the first read. These functional checks exercise the cryptographic verification path and do not constitute a proof or a comprehensive test of Bao. They also distinguish a verification failure from a mere HTTP failure: the fixtures first obtain an actual response and then test the verifier's behavior on altered input.
+
+\input{results}
+
+\section{Discussion}
+
+\subsection{When fewer requests justify reading gaps}
+
+A convenient way to interpret a comparison between split and merged schedules is to separate fixed request costs from transferred bytes. Let \(q_s,q_m\) be the request counts, \(B_s,B_m\) the response body sizes, \(d\) an effective fixed time per request, and \(R\) the effective data rate in bytes per second. If \(\Delta C=C_m-C_s\) captures changes in other work, then the merged schedule is expected to be faster under the simplified sequential model when
+\begin{equation}
+  (q_s-q_m)d > \frac{B_m-B_s}{R} + \Delta C .
+  \label{eq:break-even}
+\end{equation}
+The fixed term may include connection handling, scheduling, and a portion of process startup, as well as the artificial delay in this experiment. The residual term can include work that depends on response size, such as tree traversal, checking additional chunks, buffer allocation, or disk reads. Equation~\eqref{eq:break-even} is an explanatory model, not a fitted predictor. We do not infer a WAN data rate from the loopback measurements.
+
+Contiguous merging is an appropriate baseline for future comparisons. It does not deliberately read any additional raster gaps, and common paths and overlapping boundary chunks can be encoded once rather than repeated across neighboring responses. By contrast, a large positive threshold should be considered a latency policy with an explicit bandwidth cost. For example, if merging a pair adds 256\,KiB of response data and saves one sequential request, a link at 10\,Mbit/s would require approximately 210\,ms to transfer that extra data alone. This example omits computation and framing, but it illustrates why a gap size that helps on loopback might be a poor choice on a constrained connection. Conversely, if merging reduces both response bytes and requests, the trade-off is favorable in those dimensions even before assigning a value to latency.
+
+The distribution of gaps matters more than the nominal pixel size of a window. Tiles in one row may be adjacent, while the jump to the next selected row includes all omitted columns. Changing overview can change both how many tiles the rectangle touches and how large those compressed gaps are. Tile count alone cannot pick a threshold, because nine nearly contiguous tiles and nine spaced tiles exercise different parts of the scheduler. A design that learns the per-request overhead and estimates the incremental response size could coalesce selectively instead of applying one global threshold.
+
+\subsection{Deployment and validity limits}
+
+The benchmark deliberately uses the Bao CLI to avoid writing a custom cryptographic decoder. That choice adds subprocess overhead to both sides of every slice request. A long-running implementation using the Bao library directly could change the break-even point, as could reusing HTTP connections or issuing independent requests concurrently. HTTP/2 or HTTP/3 multiplexing can make split reads overlap instead of paying every fixed cost serially. A production comparison should include those transports and a bandwidth-limited link, as well as an implementation that keeps the cryptographic library in memory. These changes could reduce the magnitude of the measured latency differences without removing the measured gap-byte cost for the same request schedule.
+
+The image workload is intentionally narrow: two scenes, two levels, two windows, and a single pixel origin. These measurements illustrate how geometry and storage layout interact and do not characterize all Sentinel-2 products or other COG encoders. Consecutive windows in a map viewer might reuse both metadata and tiles, whereas each trial here starts with an empty application cache. The report also excludes rendering and network headers. An actual viewer may prefer the policy that verifies its first visible tile fastest, even if another policy completes the entire window sooner. That objective is not measured here.
+
+The trust model separates authenticated metadata distribution from verified retrieval. An operator would need a way to distribute fresh trusted manifests and bind roots to stable version identifiers. If the desired release is already pinned, replays of older bytes for a different release cannot be substituted for it merely by returning an old proof. If the manifest itself can be replaced, the root no longer establishes the publisher's intent. Verification therefore complements a trusted metadata mechanism, rather than removing the need for one.
+
+\input{conclusion}
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+\end{document}
